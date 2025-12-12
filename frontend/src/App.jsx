@@ -2,6 +2,9 @@ import { useState, useRef, useEffect } from 'react'
 import ReactMarkdown from 'react-markdown'
 import './App.css'
 
+// API URL - defaults to localhost for development, can be overridden in production
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+
 function App() {
   const [user, setUser] = useState(null)
   const [messages, setMessages] = useState([])
@@ -63,7 +66,7 @@ function App() {
 
   const fetchHistory = async (userId) => {
     try {
-      const res = await fetch(`http://localhost:8000/history/${userId}`)
+      const res = await fetch(`${API_URL}/history/${userId}`)
       if (res.ok) {
         const hist = await res.json()
         if (hist && hist.length > 0) {
@@ -83,7 +86,7 @@ function App() {
     const endpoint = isLogin ? '/login' : '/register'
 
     try {
-      const response = await fetch(`http://localhost:8000${endpoint}`, {
+      const response = await fetch(`${API_URL}${endpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(authForm)
@@ -158,7 +161,7 @@ function App() {
     }
 
     try {
-      const response = await fetch('http://localhost:8000/chat', {
+      const response = await fetch(`${API_URL}/chat`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -305,7 +308,7 @@ function App() {
     const [stats, setStats] = useState({ users: [], chats: [] })
 
     useEffect(() => {
-      fetch('http://localhost:8000/admin/data')
+      fetch(`${API_URL}/admin/data`)
         .then(res => res.json())
         .then(data => setStats(data))
     }, [])
