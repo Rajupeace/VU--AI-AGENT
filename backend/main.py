@@ -5,7 +5,19 @@ import asyncio
 import random
 import functools
 import glob
-print = functools.partial(print, flush=True)
+import sys
+def safe_print(*args, **kwargs):
+    encoding = sys.stdout.encoding or 'utf-8'
+    safe_args = []
+    for arg in args:
+        if isinstance(arg, str):
+            safe_args.append(arg.encode(encoding, errors='replace').decode(encoding))
+        else:
+            safe_args.append(arg)
+    import builtins
+    builtins.print(*safe_args, flush=True, **kwargs)
+
+print = safe_print
 
 from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,8 +29,10 @@ from passlib.context import CryptContext
 from jose import JWTError, jwt
 from fastapi.security import OAuth2PasswordBearer
 
-# Load environment variables
-load_dotenv()
+# Load environment variables from the backend folder explicitly
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ENV_PATH = os.path.join(BASE_DIR, ".env")
+load_dotenv(ENV_PATH, override=False)
 
 app = FastAPI(title="Vu AI - University AI Agent API")
 
@@ -125,27 +139,25 @@ elif LLM_PROVIDER in ("google", "gemini", "google_gen", "gemini-pro"):
     try:
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        # Defaulting to stable 'gemini-1.5-pro' model
-        MODEL_NAME = os.getenv("GOOGLE_MODEL", "gemini-1.5-pro")
+        MODEL_NAME = os.getenv("GOOGLE_MODEL", "gemini-2.0-flash")
         print(f"[:] Initializing Google Gemini model: {MODEL_NAME}")
 
-        # Ensure GOOGLE_API_KEY is set, as it's required by the library
-        if not os.getenv("GOOGLE_API_KEY"):
+        google_api_key = os.getenv("GOOGLE_API_KEY")
+        if not google_api_key:
             raise ValueError("GOOGLE_API_KEY is not set in the environment.")
 
-        # Use the modern ChatGoogleGenerativeAI class for Gemini models with retry
         llm = ChatGoogleGenerativeAI(
-            model=MODEL_NAME, 
-            temperature=0.5,  # Lower temp = faster, more focused responses
-            max_output_tokens=512,  # Reduced for speed (was 1024)
-            transport="rest", # Often more stable than grpc for rate limits
+            model=MODEL_NAME,
+            temperature=0.5,
+            max_output_tokens=512,
+            google_api_key=google_api_key,
         )
     except ImportError:
         print("[!] Google GenAI integration not found.")
         print("   -> Please install it with: pip install langchain-google-genai")
     except Exception as e:
         print(f"[!] Google Gemini initialization failed: {e}")
-        print("   -> Ensure `langchain-google-genai` is installed and `GOOGLE_API_KEY` is set in .env.")
+        print("   -> Falling back to the local Vignan knowledge base for responses.")
 
 elif LLM_PROVIDER in ("anthropic", "claude"):
     try:
@@ -181,9 +193,13 @@ elif LLM_PROVIDER in ("groq",):
     except Exception as e:
         print(f"[!] Groq initialization failed: {e}")
 
-# Fallback LLM stub if initialization failed
+# Fallback LLM stub if initialization failed or provider is 'offline'
 if llm is None:
-    print(f"[!] Could not initialize LLM for provider: {LLM_PROVIDER}")
+    if LLM_PROVIDER in ("offline", "demo", "local_kb", "none"):
+        print(f"[OK] Running in Offline/Demo mode (knowledge base search).")
+        MODEL_NAME = "offline-kb-search"
+    else:
+        print(f"[!] Could not initialize LLM for provider: {LLM_PROVIDER}")
 
     class _FallbackImpl(_FallbackLLM):
         async def ainvoke(self, messages):
@@ -191,18 +207,17 @@ if llm is None:
                 def __init__(self, content):
                     self.content = content
 
-            msg = (
-                "[!] No LLM available. Initialization failed.\n"
-                "Check server logs for details.\n"
-                "1. Google (Default): Ensure GOOGLE_API_KEY is set.\n"
-                "2. OpenAI: Check API key and quota.\n"
-                "3. Ollama: Ensure it's running.\n"
-                "4. SambaNova: Ensure SAMBANOVA_API_KEY is set.\n"
-                "5. Anthropic: Ensure ANTHROPIC_API_KEY is set.\n"
-                "6. Groq: Ensure GROQ_API_KEY is set.\n"
-                f"7. Verify LLM_PROVIDER in .env (Current: {LLM_PROVIDER})"
-            )
-            return _R(msg)
+            user_prompt = ""
+            for m in reversed(messages):
+                if getattr(m, "type", "") == "human" or m.__class__.__name__ == "HumanMessage":
+                    user_prompt = getattr(m, "content", "")
+                    break
+
+            if not user_prompt:
+                return _R("Hello! 🎓 How can I help you with Vignan University today?")
+
+            response_content = get_offline_fallback_response(user_prompt)
+            return _R(response_content)
 
     llm = _FallbackImpl()
 
@@ -320,6 +335,82 @@ def load_knowledge_base():
 VIGNAN_KNOWLEDGE_BASE = load_knowledge_base()
 
 
+def get_offline_fallback_response(user_prompt: str, error_reason: str = None) -> str:
+    try:
+        knowledge_text = load_knowledge_base()
+    except Exception:
+        knowledge_text = "Vignan University Vadlamudi Guntur"
+
+    matched_lines = []
+    kb_lines = knowledge_text.split("\n")
+
+    prompt_lower = (user_prompt or "").lower()
+    keywords = [w.strip("?,.!:()\"'").lower() for w in user_prompt.split() if len(w) > 2]
+
+    topic_aliases = {
+        "location": ["location", "located", "address", "campus", "where", "place", "city", "vadlamudi", "guntur"],
+        "contact": ["contact", "email", "phone", "website", "call", "reach", "office"],
+        "admission": ["admission", "apply", "join", "eligibility", "btech", "mtech", "mba", "mca", "phd"],
+        "fees": ["fee", "fees", "scholarship", "cost", "tuition", "hostel"],
+        "placement": ["placement", "job", "recruiter", "salary", "internship"],
+        "facilities": ["hostel", "facility", "lab", "library", "sports", "health", "wifi"],
+    }
+
+    expanded_keywords = set(keywords)
+    for topic, aliases in topic_aliases.items():
+        if any(alias in prompt_lower for alias in aliases):
+            expanded_keywords.update(aliases)
+            expanded_keywords.add(topic)
+
+    expanded_keywords = {kw for kw in expanded_keywords if len(kw) > 2}
+
+    for line in kb_lines:
+        cleaned_line = line.strip()
+        if not cleaned_line or cleaned_line.startswith("--- Source:"):
+            continue
+        line_lower = cleaned_line.lower()
+
+        score = 0
+        for kw in expanded_keywords:
+            if kw in line_lower:
+                score += 1
+        if score > 0:
+            matched_lines.append((score, cleaned_line))
+
+    matched_lines.sort(key=lambda x: x[0], reverse=True)
+
+    unique_lines = []
+    seen = set()
+    for score, line in matched_lines:
+        if line not in seen:
+            unique_lines.append(line)
+            seen.add(line)
+
+    reason_text = ""
+    if error_reason:
+        reason_text = f" ({error_reason})"
+
+    if unique_lines:
+        results_text = "\n".join([f"- {line}" for line in unique_lines[:10]])
+        msg = (
+            f"✨ **[Offline/Demo Mode{reason_text}]**\n\n"
+            "I’m using the local Vignan University knowledge base for this reply. Here is what I found:\n\n"
+            f"{results_text}\n\n"
+            "⚠️ *To enable full AI-generated answers, add a valid `GOOGLE_API_KEY` in `backend/.env`.*"
+        )
+    else:
+        msg = (
+            f"✨ **[Offline/Demo Mode{reason_text}]**\n\n"
+            "I couldn’t find an exact match, but here are the main Vignan University details I can share right away:\n\n"
+            "- **Name**: Vignan's Foundation for Science, Technology & Research (VFSTR)\n"
+            "- **Location**: Vadlamudi, Guntur, Andhra Pradesh, India\n"
+            "- **Email**: info@vignan.ac.in | dean_adm@vignan.ac.in\n"
+            "- **Website**: [vignan.ac.in](https://vignan.ac.in)\n\n"
+            "⚠️ *To enable full AI-generated answers, add a valid `GOOGLE_API_KEY` in `backend/.env`.*"
+        )
+    return msg
+
+
 def get_role_prompt(role: str) -> str:
     """
     Generate a system prompt tailored to the user's role with enhanced knowledge base.
@@ -361,7 +452,157 @@ def get_role_prompt(role: str) -> str:
 {role_text}"""
 
 
-# --- DATABASE SETUP ---
+# --- DATABASE SETUP & SQLITE FALLBACK ---
+import sqlite3
+
+USE_SQLITE = False
+SQLITE_DB_PATH = os.path.join(os.path.dirname(__file__), "vu_ai.db")
+
+class SQLiteCursorMock:
+    def __init__(self, table_name, query=None, db_path=SQLITE_DB_PATH):
+        self.table_name = table_name
+        self.query = query or {}
+        self.db_path = db_path
+        self.sort_field = None
+        self.sort_dir = 1
+        self.limit_val = None
+
+    def sort(self, field, direction=-1):
+        self.sort_field = field
+        self.sort_dir = direction
+        return self
+
+    def limit(self, val):
+        self.limit_val = val
+        return self
+
+    async def to_list(self, length=None):
+        def _run():
+            conn = sqlite3.connect(self.db_path)
+            conn.row_factory = sqlite3.Row
+            c = conn.cursor()
+            
+            sql = f"SELECT * FROM {self.table_name}"
+            params = []
+            
+            # Build basic WHERE clause
+            if self.query:
+                where_clauses = []
+                for k, v in self.query.items():
+                    where_clauses.append(f"{k} = ?")
+                    params.append(v)
+                sql += " WHERE " + " AND ".join(where_clauses)
+            
+            # Add sorting
+            if self.sort_field:
+                order = "ASC" if self.sort_dir == 1 else "DESC"
+                sql += f" ORDER BY {self.sort_field} {order}"
+            
+            # Add limit
+            l_val = self.limit_val or length
+            if l_val:
+                sql += f" LIMIT {l_val}"
+                
+            c.execute(sql, params)
+            rows = c.fetchall()
+            conn.close()
+            
+            results = []
+            for r in rows:
+                d = dict(r)
+                d["_id"] = d["id"] # Mock MongoDB _id
+                results.append(d)
+            return results
+        return await asyncio.to_thread(_run)
+
+class SQLiteCollectionMock:
+    def __init__(self, table_name, db_path=SQLITE_DB_PATH):
+        self.table_name = table_name
+        self.db_path = db_path
+
+    async def find_one(self, query):
+        def _run():
+            conn = sqlite3.connect(self.db_path)
+            conn.row_factory = sqlite3.Row
+            c = conn.cursor()
+            if "username" in query:
+                c.execute(f"SELECT * FROM {self.table_name} WHERE username = ?", (query["username"],))
+            elif "id" in query:
+                c.execute(f"SELECT * FROM {self.table_name} WHERE id = ?", (query["id"],))
+            elif "_id" in query:
+                c.execute(f"SELECT * FROM {self.table_name} WHERE id = ?", (query["_id"],))
+            else:
+                where_clauses = []
+                params = []
+                for k, v in query.items():
+                    key = "id" if k == "_id" else k
+                    where_clauses.append(f"{key} = ?")
+                    params.append(v)
+                if where_clauses:
+                    c.execute(f"SELECT * FROM {self.table_name} WHERE " + " AND ".join(where_clauses), params)
+                else:
+                    c.execute(f"SELECT * FROM {self.table_name} LIMIT 1")
+            row = c.fetchone()
+            conn.close()
+            if row:
+                res = dict(row)
+                res["_id"] = res["id"] # Mock MongoDB _id
+                return res
+            return None
+        return await asyncio.to_thread(_run)
+
+    async def insert_one(self, doc):
+        def _run():
+            conn = sqlite3.connect(self.db_path)
+            c = conn.cursor()
+            # Assign an ID if not present
+            doc_id = doc.get("_id") or doc.get("id") or str(random.randint(100000000, 999999999))
+            if self.table_name == "users":
+                c.execute(
+                    "INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (doc_id, doc["username"], doc["password_hash"], doc["role"], str(doc.get("created_at", "")))
+                )
+            else:
+                c.execute(
+                    "INSERT INTO chats (id, user_id, role, message, response, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+                    (doc_id, doc["user_id"], doc["role"], doc["message"], doc["response"], str(doc.get("timestamp", "")))
+                )
+            conn.commit()
+            conn.close()
+            class InsertResult:
+                def __init__(self, inserted_id):
+                    self.inserted_id = inserted_id
+            return InsertResult(doc_id)
+        return await asyncio.to_thread(_run)
+
+    def find(self, query=None):
+        return SQLiteCursorMock(self.table_name, query, self.db_path)
+
+def init_sqlite_db(db_path=SQLITE_DB_PATH):
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            username TEXT UNIQUE,
+            password_hash TEXT,
+            role TEXT,
+            created_at TEXT
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS chats (
+            id TEXT PRIMARY KEY,
+            user_id TEXT,
+            role TEXT,
+            message TEXT,
+            response TEXT,
+            timestamp TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
 mongo_uri = os.getenv("MONGO_URI", "mongodb://localhost:27017")
 try:
     client = AsyncIOMotorClient(mongo_uri)
@@ -375,7 +616,8 @@ except Exception as e:
 
 @app.on_event("startup")
 async def startup_checks():
-    """Check MongoDB and LLM provider connections on startup."""
+    """Check MongoDB and LLM provider connections on startup. Fall back to SQLite if MongoDB is down."""
+    global users_collection, chat_collection, USE_SQLITE
     print("\n" + "=" * 60)
     print("[!] VU AI AGENT - STARTUP CHECKS")
     print("=" * 60)
@@ -388,8 +630,16 @@ async def startup_checks():
         print("[OK] MongoDB connected and healthy")
     except Exception as e:
         print(f"[X] MongoDB Error: {e}")
-        print("   Continuing without database persistence...")
-        checks_passed = False
+        print("   Switching to SQLite database fallback for local persistence...")
+        USE_SQLITE = True
+        try:
+            init_sqlite_db()
+            users_collection = SQLiteCollectionMock("users")
+            chat_collection = SQLiteCollectionMock("chats")
+            print("[OK] SQLite fallback database initialized successfully.")
+        except Exception as sqlite_err:
+            print(f"[X] SQLite Initialization Error: {sqlite_err}")
+            checks_passed = False
 
     # 2. LLM provider quick check
     if isinstance(llm, _FallbackLLM):
@@ -399,8 +649,8 @@ async def startup_checks():
         try:
             print(f"[?] Checking LLM provider: {LLM_PROVIDER} (model: {MODEL_NAME})")
             test_msg = HumanMessage(content="Hello")
-            # A short timeout to avoid blocking startup for too long
-            resp = await asyncio.wait_for(llm.ainvoke([test_msg]), timeout=10)
+            # A short timeout to avoid blocking startup for too long (30s)
+            resp = await asyncio.wait_for(llm.ainvoke([test_msg]), timeout=30)
             ok = getattr(resp, "content", None)
 
             if ok:
@@ -409,7 +659,7 @@ async def startup_checks():
                 print(f"[!] LLM provider '{LLM_PROVIDER}' did not return valid content. Model: {MODEL_NAME}")
                 checks_passed = False
         except asyncio.TimeoutError:
-            print(f"[!] LLM check timeout (10s) - Model might be slow or retrying connection.")
+            print(f"[!] LLM check timeout (30s) - Model might be slow or retrying connection.")
             checks_passed = False
         except Exception as e:
             print(f"[X] LLM check failed: {e}")
@@ -521,9 +771,9 @@ async def chat(request: ChatRequest):
             
             while True:
                 try:
-                    # Timeout set to 10s for fast responses
+                    # Timeout set to 30s to allow robust connection while maintaining speed
                     ai_response = await asyncio.wait_for(
-                        llm.ainvoke(messages), timeout=10
+                        llm.ainvoke(messages), timeout=30
                     )
                     response_text = ai_response.content.strip()
                     break # Success
@@ -550,27 +800,12 @@ async def chat(request: ChatRequest):
             print(f"   [OK] LLM Response: {response_text[:80]}...")
 
         except asyncio.TimeoutError:
-            print("   [Timeout] LLM timeout (90s)")
-            response_text = (
-                "[Timeout] The AI is taking a bit longer than usual. "
-                f"The model ({MODEL_NAME}) might be busy. Please try asking again!"
-            )
+            print("   [Timeout] LLM timeout (10s)")
+            response_text = get_offline_fallback_response(user_message, error_reason="Timeout")
         except Exception as llm_error:
             error_msg = str(llm_error).lower()
             print(f"   [X] LLM Error: {error_msg[:100]}")
-
-            if "not found" in error_msg and "model" in error_msg:
-                response_text = (
-                    f"[X] The AI model ({MODEL_NAME or 'unknown'}) is not available. "
-                    f"Please ensure the model is available for provider '{LLM_PROVIDER}'."
-                )
-            elif "429" in error_msg or "rate limit" in error_msg or "quota" in error_msg:
-                response_text = "[!] I'm receiving too many requests right now. Please wait a moment and try again! (Rate Limit Exceeded)"
-            else:
-                response_text = (
-                    f"[!] The AI encountered an error: {str(llm_error)}. "
-                    "Please check the LLM provider configuration and try again."
-                )
+            response_text = get_offline_fallback_response(user_message, error_reason="LLM Error")
 
         # 5. Update cache and save to Database
         try:

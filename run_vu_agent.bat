@@ -12,7 +12,7 @@ cd /d "%ROOT_DIR%"
 echo.
 echo [1/2] Starting Backend Server...
 echo --------------------------------
-start "Vu AI Backend" cmd /k "cd backend && python -m uvicorn main:app --reload --host 0.0.0.0 --port 8000"
+start "Vu AI Backend" cmd /k "cd backend && uv run python -m uvicorn main:app --reload --host 0.0.0.0 --port 8000"
 
 timeout /t 5 /nobreak >nul
 

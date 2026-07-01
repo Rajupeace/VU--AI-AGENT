@@ -2,8 +2,8 @@ import { useState, useRef, useEffect } from 'react'
 import ReactMarkdown from 'react-markdown'
 import './App.css'
 
-// API URL - defaults to localhost for development, can be overridden in production
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+// API URL - defaults to empty string to use Vite proxy, can be overridden in production
+const API_URL = import.meta.env.VITE_API_URL || ''
 
 function App() {
   const [user, setUser] = useState(null)
@@ -83,7 +83,7 @@ function App() {
   const handleAuth = async (e) => {
     e.preventDefault()
     setAuthError('')
-    const endpoint = isLogin ? '/login' : '/register'
+    const endpoint = isLogin ? '/auth/login' : '/auth/register'
 
     try {
       const response = await fetch(`${API_URL}${endpoint}`, {
